@@ -14,11 +14,18 @@ from .engine import (  # noqa: F401
     Identity,
     Verdict,
     build_statement,
+    changed_dependencies,
     context_from_github,
+    control_refs,
     evaluate,
+    findings_from_osv,
+    findings_from_sarif,
     identify,
+    judge_findings,
     pae,
+    scan_changes,
     summary_markdown,
+    ticket_refs,
 )
 
 __version__ = ENGINE_VERSION

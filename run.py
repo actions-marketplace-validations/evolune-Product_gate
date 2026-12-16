@@ -12,10 +12,20 @@ Two modes, chosen by whether `evolune-api-key` is set:
   hosted  the context is sent to Evolune, the workspace's approval policy is
           laid over the repo file, and the attestation comes back signed by
           the platform key published at /gate/public-key
+
+Content checks (committed secrets, destructive migrations) always run here,
+on the runner, over the diff GitHub returns. In hosted mode the findings are
+sent and the diff is not: source code never leaves the runner. Results from
+other scanners join through `sarif-path`.
+
+Dependencies the change adds or moves are looked up in OSV from here: a
+package name and a version are sent, nothing else. `dependency-lookup: false`
+switches that off.
 """
 from __future__ import annotations
 
 import base64
+import glob
 import hashlib
 import json
 import os
@@ -26,10 +36,10 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from evolune_gate import config, github_api  # noqa: E402
+from evolune_gate import config, github_api, osv  # noqa: E402
 from evolune_gate.engine import (  # noqa: E402
     ENGINE_VERSION, RULE_FILES, STATUS_BLOCKED, STATUS_NEEDS_APPROVAL, STATUS_PASS, STATUS_SKIPPED, GateRules,
-    build_statement, context_from_github, evaluate, summary_markdown,
+    build_statement, context_from_github, evaluate, findings_from_sarif, summary_markdown,
 )
 
 # How each verdict shows as the commit status a branch rule can require.
@@ -80,8 +90,33 @@ def _pr_number(event: dict) -> int | None:
     return int(override) if override.isdigit() else None
 
 
+def _load_sarif(ctx, spec: str) -> None:
+    """Add the findings of every SARIF file matching `spec` (paths or globs,
+    separated by commas or new lines) to the context. A file that is named
+    and cannot be read is an error, not an empty report: a scanner that
+    crashed must not look like a scanner that found nothing."""
+    for pattern in [p.strip() for p in spec.replace("\n", ",").split(",") if p.strip()]:
+        paths = sorted(glob.glob(pattern, recursive=True))
+        if not paths:
+            raise SystemExit(f"::error::evolune-gate: sarif-path '{pattern}' matched no file")
+        for path in paths:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    doc = json.load(f)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"::error::evolune-gate: could not read SARIF file {path}: {exc}")
+            findings, meta = findings_from_sarif(doc)
+            ctx.findings.extend(findings)
+            for tool in meta["tools"]:
+                if tool not in ctx.reports:
+                    ctx.reports.append(tool)
+            print(f"evolune-gate: {path}: {meta['total']} result(s) from {', '.join(meta['tools']) or 'no tool'}"
+                  + (" (only the most severe 500 kept)" if meta["truncated"] else ""))
+
+
 def _hosted(api_url: str, api_key: str, ctx, repo_rules) -> dict:
-    body = json.dumps({"context": ctx.as_dict(), "repo_rules": repo_rules,
+    # The scan has run here; what is sent is the findings, without the diff.
+    body = json.dumps({"context": ctx.prescanned().as_dict(), "repo_rules": repo_rules,
                        "evaluator": f"evolune-gate/action@{os.environ.get('GITHUB_WORKFLOW', 'workflow')}"}).encode()
     req = urllib.request.Request(f"{api_url.rstrip('/')}/v1/gate/evaluate", data=body, method="POST", headers={
         "Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "User-Agent": "evolune-gate",
@@ -128,6 +163,23 @@ def main() -> int:
     print(f"evolune-gate: rules from {config_path} on {base_ref or '?'}: "
           f"{'found' if repo_rules else 'none, default rules apply'}")
     rule_files = tuple(dict.fromkeys((config_path.removeprefix("./"),) + RULE_FILES))
+    sarif_spec = _input("sarif-path")
+    if sarif_spec:
+        _load_sarif(ctx, sarif_spec)
+    # Known vulnerabilities in the dependencies this change adds or moves.
+    # Looked up here, on the runner, in both modes: the hosted evaluation is
+    # sent the findings and has no diff to read the dependencies from.
+    base_rules = GateRules.from_dict(repo_rules, source="repo-yaml") if repo_rules else GateRules()
+    uses_deps = base_rules.check_dependencies != "off" or any(
+        "check_dependencies" in entry for entry in base_rules.agents.values())
+    if uses_deps and _input("dependency-lookup", "true").lower() in ("1", "true", "yes"):
+        deps = osv.attach(ctx, api_url=_input("osv-api-url") or None)
+        if deps["status"] == "failed":
+            print(f"::warning::evolune-gate: {deps.get('error')}; {deps['packages']} changed dependencies "
+                  f"were not looked up")
+        elif deps["packages"]:
+            print(f"evolune-gate: looked up {deps['packages']} changed dependencies in OSV, "
+                  f"{deps['vulnerable']} with known vulnerabilities")
     api_key = _input("evolune-api-key")
     api_url = _input("evolune-api-url", "https://api.evoluneos.com")
 
@@ -141,8 +193,7 @@ def main() -> int:
         details = result.get("details_url")
         mode = "hosted"
     else:
-        rules = GateRules.from_dict(repo_rules, source="repo-yaml") if repo_rules else GateRules()
-        verdict = evaluate(ctx, rules, rule_files=rule_files)
+        verdict = evaluate(ctx, base_rules, rule_files=rule_files)
         verdict_d = verdict.as_dict()
         status = verdict.status
         envelope, digest, details = None, None, None
@@ -161,6 +212,13 @@ def main() -> int:
           f" — {ident.get('vendor_name') or 'human'} (operator: {ident.get('operator') or '-'})")
     for reason in verdict_d.get("reasons") or []:
         print(f"  - {reason}")
+    for f in verdict_d.get("findings") or []:
+        if f.get("action") == "note" or f.get("waived"):
+            continue
+        level = "error" if f.get("action") == "block" else "warning"
+        # A finding about the pull request itself (its ticket) has no file.
+        where = f"file={f['path']},line={f.get('line') or 1}," if f.get("path") else ""
+        print(f"::{level} {where}title=Evolune Gate: {f.get('check')}/{f.get('rule')}::{f.get('message')}")
 
     att_path = _input("attestation-path", "evolune-gate-attestation.intoto.json")
     if envelope:
@@ -192,6 +250,8 @@ def main() -> int:
     _output("agent", ident.get("vendor") or "")
     _output("operator", ident.get("operator") or "")
     _output("attestation-digest", digest or "")
+    _output("findings", (verdict_d.get("checks") or {}).get("total", 0))
+    _output("blocking-findings", (verdict_d.get("checks") or {}).get("blocking", 0))
     if details:
         _output("details-url", details)
 

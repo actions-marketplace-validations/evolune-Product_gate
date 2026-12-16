@@ -9,25 +9,39 @@ account at all; the backend runs the same code behind `/v1/gate/evaluate`
 and the GitHub App webhook. One engine, two hosts, so a verdict never
 depends on which path produced it.
 
-Three jobs:
+Four jobs:
 
   identify(ctx)        which agent authored the change, from the evidence
                        GitHub already carries — the PR author login, commit
                        authors, `Co-authored-by:` trailers, branch prefixes,
                        and message markers — and which human operated it
+  scan_changes(ctx)    what is in the change: committed secrets and
+                       destructive migrations, read from the added lines of
+                       the diff, plus findings any other scanner reported
+                       (`findings_from_sarif`), and which dependencies the
+                       change adds or moves (`changed_dependencies`), so the
+                       host can look them up for known vulnerabilities
   evaluate(ctx, rules) the verdict: pass / needs_approval / blocked / skipped
   build_statement(...) the in-toto Statement that gets signed into a DSSE
                        envelope by whoever is hosting the engine
 
-Nothing here calls the network and nothing here reads a file.
+Nothing here calls the network and nothing here reads a file. The lookup of
+a dependency in a vulnerability database is the host's job: the engine says
+what to ask (`osv_queries`) and reads the answer (`findings_from_osv`). The
+same split holds for tickets: the engine reads which ticket a pull request
+names (`ticket_refs`); the host says whether it exists, and may compare the
+change with it. The engine never calls a model, and a comparison one made can
+only ask for a human: it never passes a change and never blocks one.
 """
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import math
 import re
 from dataclasses import asdict, dataclass, field
 
-ENGINE_VERSION = "1.0.2"
+ENGINE_VERSION = "1.3.0"
 
 # Where a repository keeps its gate rules. The rules are always read from the
 # pull request's *base* branch, never from the pull request itself, and a pull
@@ -213,6 +227,29 @@ class GateContext:
     # closed rather than judge the part it saw. 0 = not known.
     changed_files: int = 0
     commit_count: int = 0
+    # Content checks. A file may carry `patch` (GitHub's unified diff for it);
+    # the engine reads only the added lines. `scan` is the coverage of a scan
+    # the caller already ran (the Action scans on the runner and sends the
+    # findings, never the diff); None means the engine scans the patches here.
+    scan: dict | None = None
+    # True when the files came from GitHub's own API, which returns a diff for
+    # every text file it can: a file with added lines and no diff is then one
+    # the gate could not read, not one nobody sent.
+    diff_expected: bool = False
+    findings: list[dict] = field(default_factory=list)   # pre-scanned or from other scanners
+    reports: list[str] = field(default_factory=list)     # scanners that reported on this commit
+    waivers: list[dict] = field(default_factory=list)    # {fingerprint, by, by_login?, reason, expires_at?}
+    # The dependency lookup the host ran: {status: ran|failed|off, packages,
+    # vulnerable, error?}. None = no lookup was made. Its findings sit in
+    # `findings` with source "osv".
+    deps: dict | None = None
+    # What the host found out about the ticket this change names: {status:
+    # found|not_found|failed, key, state?, closed?, url?}. None = nobody looked.
+    ticket: dict | None = None
+    # A comparison of the change with that ticket, made by a model on the
+    # host: {status: ran|failed|not_run, verdict?, missing: [], extra: [],
+    # model?, reason?}. None = none was made.
+    conformance: dict | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "GateContext":
@@ -228,10 +265,28 @@ class GateContext:
         ctx.reviews = reviews
         ctx.number = int(ctx.number or 0)
         ctx.files = [f for f in (ctx.files or []) if isinstance(f, dict) and f.get("path")]
+        ctx.findings = [f for f in (ctx.findings or []) if isinstance(f, dict) and f.get("fingerprint")]
+        ctx.waivers = [w for w in (ctx.waivers or []) if isinstance(w, dict) and w.get("fingerprint")]
+        ctx.reports = [str(r) for r in (ctx.reports or []) if r]
+        ctx.scan = ctx.scan if isinstance(ctx.scan, dict) else None
+        ctx.deps = ctx.deps if isinstance(ctx.deps, dict) else None
+        ctx.ticket = ctx.ticket if isinstance(ctx.ticket, dict) else None
+        ctx.conformance = ctx.conformance if isinstance(ctx.conformance, dict) else None
         return ctx
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+    def prescanned(self) -> "GateContext":
+        """This context with the scan already done and the diff removed: what
+        the Action sends to a hosted evaluation. The findings travel; the
+        source code does not."""
+        result = scan_changes(self)
+        d = self.as_dict()
+        d["files"] = [{k: v for k, v in f.items() if k != "patch"} for f in self.files]
+        d["scan"] = result["coverage"]
+        d["findings"] = result["findings"] + [f for f in self.findings if f.get("source") != "engine"]
+        return GateContext.from_dict(d)
 
 
 def context_from_github(pr: dict, commits: list[dict], files: list[dict], reviews: list[dict]) -> GateContext:
@@ -255,6 +310,7 @@ def context_from_github(pr: dict, commits: list[dict], files: list[dict], review
         assignees=[(a or {}).get("login", "") for a in (pr.get("assignees") or []) if a],
         changed_files=int(pr.get("changed_files") or 0),
         commit_count=int(pr.get("commits") or 0),
+        diff_expected=True,
     )
     for c in commits or []:
         git = c.get("commit") or {}
@@ -274,6 +330,7 @@ def context_from_github(pr: dict, commits: list[dict], files: list[dict], review
                 "additions": int(f.get("additions") or 0),
                 "deletions": int(f.get("deletions") or 0),
                 "status": f.get("status") or "",
+                **({"patch": f["patch"]} if isinstance(f.get("patch"), str) else {}),
             })
     for r in reviews or []:
         ru = r.get("user") or {}
@@ -310,16 +367,53 @@ class GateRules:
     blocked_agents: list[str] = field(default_factory=list)        # vendor keys
     allowed_agents: list[str] = field(default_factory=list)        # empty = all
     block_unidentified_bots: bool = False
+    # Content checks: "block" | "review" | "off". At "block" a high or critical
+    # finding stops the merge until it is fixed or a named human waives it, and
+    # a lesser one needs a human approval; at "review" every finding needs a
+    # human approval. Written in the rules file as `checks: {secrets: block}`.
+    check_secrets: str = "block"
+    check_migrations: str = "review"
+    # Findings other scanners reported (SARIF): the severity from which they
+    # block, or "off". Below it they are listed and decide nothing.
+    sarif_block_at: str = "high"
+    sarif_scope: str = "changed"          # "changed": only files this PR touches; "all"
+    required_scanners: list[str] = field(default_factory=list)     # tools that must have reported
+    # Dependencies this change adds or moves to a version with a known
+    # vulnerability. Same levels as the other checks.
+    check_dependencies: str = "review"
+    # The change must name the ticket it was asked for in. Off by default:
+    # not every team works from tickets. `ticket_projects` narrows which keys
+    # count ("PAY" accepts PAY-12); empty = any key, or the workspace's own
+    # project when the host knows it.
+    check_ticket: str = "off"
+    ticket_projects: list[str] = field(default_factory=list)
+    # Compare the change with its ticket. Needs a host that holds both (the
+    # Evolune GitHub App). Only "review" or "off": a model's reading may ask
+    # for a human, and is never allowed to block or to approve.
+    check_conformance: str = "off"
+    # Stricter rules for one agent, keyed by vendor key: `agents: {devin:
+    # {min_approvers: 2}}`. An entry can only tighten the rules above it,
+    # never relax them, so a rules file cannot exempt an agent from the
+    # workspace policy. `applied_agent` names the entry that was applied.
+    agents: dict = field(default_factory=dict)
+    applied_agent: str = ""
 
     @classmethod
     def from_dict(cls, d: dict | None, *, source: str = "repo-yaml") -> "GateRules":
         d = dict(d or {})
+        checks = d.pop("checks", None)
+        if isinstance(checks, dict):
+            for short, key in _CHECK_KEYS:
+                if short in checks and key not in d:
+                    d[key] = checks[short]
         rules = cls(source=source)
         for key, current in asdict(rules).items():
-            if key not in d or key == "source":
+            if key not in d or key in ("source", "applied_agent"):
                 continue
             value = d[key]
-            if isinstance(current, bool):
+            if isinstance(current, dict):
+                setattr(rules, key, _agent_overrides(value))
+            elif isinstance(current, bool):
                 setattr(rules, key, _as_bool(value))
             elif isinstance(current, int):
                 try:
@@ -332,10 +426,95 @@ class GateRules:
                 setattr(rules, key, str(value))
         if rules.scope not in ("agents", "all"):
             rules.scope = "agents"
+        # YAML reads a bare `off` as False; an unknown level falls back to the
+        # default, never to "off": a typo must not switch a check off.
+        defaults = cls()
+        for key in ("check_secrets", "check_migrations", "check_dependencies"):
+            level = str(getattr(rules, key)).strip().lower()
+            level = {"false": "off", "none": "off", "true": getattr(defaults, key)}.get(level, level)
+            setattr(rules, key, level if level in CHECK_LEVELS else getattr(defaults, key))
+        # These two are off by default, so a level nobody can read means
+        # "review": someone who wrote the key wanted the check.
+        for key in ("check_ticket", "check_conformance"):
+            level = str(getattr(rules, key)).strip().lower()
+            level = {"false": "off", "none": "off", "": "off"}.get(level, level)
+            setattr(rules, key, level if level in CHECK_LEVELS else "review")
+        if rules.check_conformance == "block":
+            rules.check_conformance = "review"
+        rules.ticket_projects = [k.upper() for k in rules.ticket_projects]
+        at = str(rules.sarif_block_at).strip().lower()
+        at = {"false": "off", "none": "off", "error": "high", "warning": "medium", "note": "low"}.get(at, at)
+        rules.sarif_block_at = at if (at == "off" or at in _SEVERITY_RANK) else defaults.sarif_block_at
+        if rules.sarif_scope not in ("changed", "all"):
+            rules.sarif_scope = "changed"
         return rules
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+    def for_agent(self, vendor: str | None) -> "GateRules":
+        """These rules with the entry for `vendor` laid over them. Every key
+        moves in one direction only: more approvals, more protected paths, a
+        smaller size cap, a stricter check."""
+        override = self.agents.get(vendor or "")
+        if not override:
+            return self
+        given = GateRules.from_dict(override)
+        eff = GateRules.from_dict(self.as_dict(), source=self.source)
+        for key in override:
+            if key in ("min_approvers", "min_review_score"):
+                setattr(eff, key, max(getattr(eff, key), getattr(given, key)))
+            elif key in ("max_files_changed", "max_diff_lines"):
+                caps = [c for c in (getattr(eff, key), getattr(given, key)) if c]
+                setattr(eff, key, min(caps) if caps else 0)
+            elif key in ("protected_paths", "required_scanners"):
+                merged = getattr(eff, key) + [x for x in getattr(given, key) if x not in getattr(eff, key)]
+                setattr(eff, key, merged)
+            elif key in ("operator_cannot_approve", "require_fresh_approval"):
+                setattr(eff, key, getattr(eff, key) or getattr(given, key))
+            elif key in ("check_secrets", "check_migrations", "check_dependencies", "check_ticket",
+                         "check_conformance"):
+                setattr(eff, key, max(getattr(eff, key), getattr(given, key), key=CHECK_LEVELS[::-1].index))
+            elif key == "sarif_block_at":
+                eff.sarif_block_at = min(eff.sarif_block_at, given.sarif_block_at,
+                                         key=lambda at: _SEVERITY_RANK.get(at, 99))
+            elif key == "block" and _as_bool(override[key]) and vendor not in eff.blocked_agents:
+                eff.blocked_agents = eff.blocked_agents + [vendor]
+        eff.applied_agent = vendor or ""
+        return eff
+
+
+_CHECK_KEYS = (("secrets", "check_secrets"), ("migrations", "check_migrations"),
+               ("dependencies", "check_dependencies"), ("ticket", "check_ticket"),
+               ("conformance", "check_conformance"), ("sarif", "sarif_block_at"))
+_AGENT_KEYS = ("min_approvers", "min_review_score", "max_files_changed", "max_diff_lines", "protected_paths",
+               "required_scanners", "operator_cannot_approve", "require_fresh_approval", "check_secrets",
+               "check_migrations", "check_dependencies", "check_ticket", "check_conformance",
+               "sarif_block_at", "block")
+
+
+def _agent_overrides(v) -> dict:
+    """The `agents:` map with vendor keys normalised ("Claude Code" and
+    "claude-code" both become claude_code) and only the keys an entry may set."""
+    if not isinstance(v, dict):
+        return {}
+    names = {re.sub(r"[\s-]+", "_", vendor.name.strip().lower()): vendor.key for vendor in VENDORS}
+    out: dict = {}
+    for raw_key, raw in v.items():
+        if not isinstance(raw, dict):
+            continue
+        key = re.sub(r"[\s-]+", "_", str(raw_key).strip().lower())
+        key = names.get(key, key)
+        entry = dict(raw)
+        checks = entry.pop("checks", None)
+        if isinstance(checks, dict):
+            for short, long in _CHECK_KEYS:
+                if short in checks and long not in entry:
+                    entry[long] = checks[short]
+        entry = {k: entry[k] for k in _AGENT_KEYS if k in entry and entry[k] is not None}
+        if entry and key:
+            out[key[:60]] = entry
+    return out
 
 
 def _as_bool(v) -> bool:
@@ -516,6 +695,776 @@ def _operator(ctx: GateContext) -> tuple[str | None, str | None]:
     return None, None
 
 
+# ── Content checks ────────────────────────────────────────────────────────────
+#
+# What is in the change, read from the added lines of the diff. Two checks
+# are built in because they are the two mistakes that cannot be taken back:
+# a secret that reaches git history, and a migration that drops data. Every
+# other scanner reports through SARIF (`findings_from_sarif`) and is judged
+# by the same rules.
+#
+# A finding never carries the secret itself, only the rule, the place and a
+# fingerprint: the fingerprint is what a waiver names, and it stays the same
+# when the line moves.
+
+CHECK_SECRETS = "secrets"
+CHECK_MIGRATIONS = "migrations"
+CHECK_DEPENDENCIES = "dependencies"
+CHECK_TICKET = "ticket"
+CHECK_CONFORMANCE = "conformance"
+CHECK_LEVELS = ("block", "review", "off")
+SEVERITIES = ("info", "low", "medium", "high", "critical")
+_SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
+
+_MAX_LINE = 4000          # a longer added line is minified or generated; its head is scanned
+_MAX_FINDINGS = 200       # per evaluation; the total is always reported
+
+# (rule, severity, pattern). A named provider's key format is a fact, so it is
+# high or critical; the generic rule is a guess, so it is medium and can only
+# ever ask for a human.
+_SECRET_RULES: tuple[tuple[str, str, re.Pattern], ...] = (
+    ("private-key", "critical", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----")),
+    ("aws-access-key-id", "critical", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("aws-secret-access-key", "critical", re.compile(
+        r"(?i)aws[^\n]{0,24}?secret[^\n]{0,24}?[=:]\s*['\"]?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])")),
+    ("github-token", "critical", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b")),
+    ("anthropic-api-key", "critical", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{24,}")),
+    ("openai-api-key", "critical", re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{40,}")),
+    ("stripe-live-key", "critical", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}")),
+    ("razorpay-live-key", "high", re.compile(r"\brzp_live_[A-Za-z0-9]{14,}")),
+    ("google-api-key", "high", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("slack-token", "critical", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("slack-webhook", "high", re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+")),
+    ("npm-token", "critical", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("pypi-token", "critical", re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,}")),
+    ("evolune-api-key", "critical", re.compile(r"\badlc_live_[A-Za-z0-9]{24,}")),
+    ("database-url-with-password", "high", re.compile(
+        r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?)://[^\s:/@'\"]+:([^\s@'\"]{6,})@[^\s'\"/]+")),
+)
+_GENERIC_SECRET_RE = re.compile(
+    r"(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|"
+    r"client[_-]?secret)[a-z0-9_]*)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{12,})['\"]")
+_PLACEHOLDER_RE = re.compile(
+    r"(?i)example|sample|placeholder|changeme|change[_-]me|dummy|redacted|your[_-]|xxxx|\*\*\*\*|<[^>]+>|\$\{|\{\{|%\(|"
+    r"\b(?:os\.environ|process\.env|getenv|secrets\.)")
+
+# (rule, severity, pattern, what it means). Applied to added lines of schema
+# migrations and .sql files, outside a `downgrade()`: undoing a migration is
+# supposed to drop what it created.
+_MIGRATION_RULES: tuple[tuple[str, str, re.Pattern, str], ...] = (
+    ("drop-table", "high",
+     re.compile(r"(?i)\bDROP\s+TABLE\b|\bop\.drop_table\s*\(|\bmigrations\.DeleteModel\s*\(|\bdropTable\s*\("),
+     "drops a table; the data in it cannot be recovered by rolling back"),
+    ("drop-column", "high",
+     re.compile(r"(?i)\bDROP\s+COLUMN\b|\bop\.drop_column\s*\(|\bmigrations\.RemoveField\s*\(|\bremoveColumn\s*\("),
+     "drops a column; the data in it cannot be recovered by rolling back"),
+    ("truncate", "high", re.compile(r"(?i)^\s*TRUNCATE\b|\bTRUNCATE\s+TABLE\b"),
+     "empties a table"),
+    ("alter-column-type", "medium",
+     re.compile(r"(?i)\bALTER\s+COLUMN\s+\S+\s+(?:SET\s+DATA\s+)?TYPE\b|\bop\.alter_column\s*\([^\n]*\btype_\s*=|"
+                r"\bmigrations\.AlterField\s*\("),
+     "changes a column's type; this can rewrite and lock the table, and can lose precision"),
+    ("not-null-without-default", "medium",
+     re.compile(r"(?i)\bADD\s+(?:COLUMN\s+)?(?!CONSTRAINT)\S+[^\n;]*\bNOT\s+NULL\b(?![^\n;]*\bDEFAULT\b)|"
+                r"\bop\.add_column\s*\([^\n]*nullable\s*=\s*False(?![^\n]*server_default)"),
+     "adds a required column with no default; it fails on a table that already has rows"),
+    ("rename", "medium",
+     re.compile(r"(?i)\bRENAME\s+(?:COLUMN|TO)\b|\bop\.rename_table\s*\(|\bmigrations\.Rename(?:Field|Model)\s*\(|"
+                r"\bop\.alter_column\s*\([^\n]*\bnew_column_name\s*="),
+     "renames a table or column; code still running the old name breaks during the deploy"),
+)
+_MIGRATION_DIR_RE = re.compile(r"(?i)(?:^|/)(?:migrations?|alembic|migrate|db/migrate|versions)/")
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
+_FUNC_RE = re.compile(r"\bdef\s+(upgrade|downgrade|forwards|backwards)\b|\b(up|down)\s*(?::|=|\()")
+
+
+def _entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum((n / len(value)) * math.log2(n / len(value)) for n in counts.values())
+
+
+def fingerprint(check: str, rule: str, path: str, key: str) -> str:
+    """What a waiver names. Built from the rule, the file and the matched
+    content (hashed), never the line number, so it survives the line moving."""
+    inner = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
+    return hashlib.sha256(f"{check}|{rule}|{path}|{inner}".encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _finding(check: str, rule: str, severity: str, path: str, line: int, message: str, key: str,
+             source: str = "engine") -> dict:
+    return {"check": check, "rule": rule, "severity": severity, "path": path, "line": int(line or 0),
+            "message": message[:300], "fingerprint": fingerprint(check, rule, path, key), "source": source}
+
+
+def added_lines(patch: str):
+    """(new line number, text, enclosing function hint) for every added line of
+    a unified diff. The hint is the nearest `def upgrade` / `def downgrade`
+    seen in the hunk header or in the lines above."""
+    number = 0
+    scope = ""
+    for raw in (patch or "").split("\n"):
+        m = _HUNK_RE.match(raw)
+        if m:
+            number = int(m.group(1))
+            fm = _FUNC_RE.search(m.group(2) or "")
+            scope = (fm.group(1) or fm.group(2)) if fm else ""
+            continue
+        if raw.startswith("\\"):          # "\ No newline at end of file"
+            continue
+        if raw.startswith("-"):
+            continue
+        text_ = raw[1:] if raw[:1] in ("+", " ") else raw
+        fm = _FUNC_RE.search(text_) if text_.lstrip().startswith(("def ", "up", "down", "async ", "export ")) else None
+        if fm:
+            scope = fm.group(1) or fm.group(2)
+        if raw.startswith("+"):
+            yield number, text_[:_MAX_LINE], scope
+        number += 1
+
+
+def is_migration_path(path: str) -> bool:
+    low = (path or "").lower()
+    return low.endswith(".sql") or bool(_MIGRATION_DIR_RE.search(low) and low.endswith((".py", ".sql", ".rb", ".js", ".ts")))
+
+
+def scan_secrets(path: str, patch: str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for number, line, _ in added_lines(patch):
+        matched_spans: list[tuple[int, int]] = []
+        for rule, severity, pattern in _SECRET_RULES:
+            for m in pattern.finditer(line):
+                value = m.group(m.lastindex or 0)
+                if _PLACEHOLDER_RE.search(m.group(0)) or len(set(value)) < 5:
+                    continue
+                if any(a <= m.start() < b for a, b in matched_spans):
+                    continue            # one finding per secret, under the more specific rule
+                matched_spans.append((m.start(), m.end()))
+                f = _finding(CHECK_SECRETS, rule, severity, path, number,
+                             f"A secret is committed in this change ({rule.replace('-', ' ')}).", value)
+                if f["fingerprint"] not in seen:
+                    seen.add(f["fingerprint"])
+                    out.append(f)
+        for m in _GENERIC_SECRET_RE.finditer(line):
+            name, value = m.group(1), m.group(2)
+            if any(a <= m.start(2) < b for a, b in matched_spans):
+                continue
+            if _PLACEHOLDER_RE.search(m.group(0)) or _entropy(value) < 3.5:
+                continue
+            f = _finding(CHECK_SECRETS, "hardcoded-credential", "medium", path, number,
+                         f"`{name[:60]}` is assigned a literal that looks like a credential.", value)
+            if f["fingerprint"] not in seen:
+                seen.add(f["fingerprint"])
+                out.append(f)
+    return out
+
+
+def scan_migrations(path: str, patch: str) -> list[dict]:
+    if not is_migration_path(path):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for number, line, scope in added_lines(patch):
+        if scope in ("downgrade", "backwards", "down"):
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "--", "//")):
+            continue
+        for rule, severity, pattern, meaning in _MIGRATION_RULES:
+            if pattern.search(line):
+                f = _finding(CHECK_MIGRATIONS, rule, severity, path, number,
+                             f"This migration {meaning}.", re.sub(r"\s+", " ", stripped))
+                if f["fingerprint"] not in seen:
+                    seen.add(f["fingerprint"])
+                    out.append(f)
+    return out
+
+
+def scan_changes(ctx: GateContext) -> dict:
+    """Run the built-in checks over the diff. Independent of the rules: the
+    rules decide what a finding does, not whether it is found. Returns
+    {"findings": [...], "coverage": {...}}; a file with added lines and no
+    diff (too large for GitHub to return) is listed as unscanned, and the
+    verdict treats that as a reason to need a human."""
+    findings: list[dict] = []
+    unscanned: list[str] = []
+    scanned = 0
+    with_additions = 0
+    any_patch = any(isinstance(f.get("patch"), str) for f in ctx.files)
+    for f in ctx.files:
+        path = f.get("path", "")
+        if (f.get("status") or "") == "removed" or int(f.get("additions") or 0) <= 0:
+            continue
+        with_additions += 1
+        patch = f.get("patch")
+        if not isinstance(patch, str) or not patch:
+            unscanned.append(path)
+            continue
+        scanned += 1
+        findings.extend(scan_secrets(path, patch))
+        findings.extend(scan_migrations(path, patch))
+    if not any_patch and with_additions and not ctx.diff_expected:
+        # Nothing to read at all: the caller sent no diff. That is "did not
+        # run", which the verdict says in words, not a pile of unscanned files.
+        return {"findings": [], "coverage": {"status": "not_run", "files": with_additions, "scanned": 0,
+                                             "unscanned": [], "unscanned_count": 0}}
+    return {"findings": findings, "coverage": {
+        "status": "ran", "files": with_additions, "scanned": scanned,
+        "unscanned": unscanned[:20], "unscanned_count": len(unscanned)}}
+
+
+def _sarif_severity(result: dict, rule: dict) -> str:
+    for props in ((result.get("properties") or {}), (rule.get("properties") or {})):
+        raw = props.get("security-severity")
+        try:
+            score = float(raw)
+        except (TypeError, ValueError):
+            continue
+        return "critical" if score >= 9 else "high" if score >= 7 else "medium" if score >= 4 else "low"
+    level = (result.get("level") or (rule.get("defaultConfiguration") or {}).get("level") or "warning").lower()
+    return {"error": "high", "warning": "medium", "note": "low", "none": "info"}.get(level, "medium")
+
+
+def findings_from_sarif(doc: dict, *, tool: str | None = None, limit: int = 500) -> tuple[list[dict], dict]:
+    """Findings from a SARIF 2.1.0 document, in the engine's own shape, so a
+    result from Semgrep, Trivy, gitleaks, CodeQL or anything else is judged by
+    the same rules and can be waived the same way. Returns (findings, meta);
+    the worst `limit` are kept and meta says how many there were."""
+    out: list[dict] = []
+    tools: list[str] = []
+    for run in (doc or {}).get("runs") or []:
+        driver = ((run.get("tool") or {}).get("driver") or {})
+        name = re.sub(r"[^a-z0-9_.-]+", "-", str(tool or driver.get("name") or "scanner").strip().lower())[:40] or "scanner"
+        if name not in tools:
+            tools.append(name)
+        rules_by_id = {r.get("id"): r for r in (driver.get("rules") or []) if isinstance(r, dict)}
+        for result in run.get("results") or []:
+            if not isinstance(result, dict) or (result.get("suppressions") or []):
+                continue
+            rule_id = str(result.get("ruleId") or (result.get("rule") or {}).get("id") or "rule")[:120]
+            loc = (((result.get("locations") or [{}])[0] or {}).get("physicalLocation") or {})
+            path = str(((loc.get("artifactLocation") or {}).get("uri") or "")).removeprefix("file://").lstrip("./")
+            line = int(((loc.get("region") or {}).get("startLine")) or 0)
+            message = str(((result.get("message") or {}).get("text")) or rule_id)
+            prints = result.get("partialFingerprints") or result.get("fingerprints") or {}
+            key = "|".join(f"{k}={prints[k]}" for k in sorted(prints)) if prints else message
+            out.append(_finding(name, rule_id, _sarif_severity(result, rules_by_id.get(rule_id) or {}),
+                                path, line, message, key, source=f"sarif:{name}"))
+    total = len(out)
+    out.sort(key=lambda f: _SEVERITY_RANK.get(f["severity"], 0), reverse=True)
+    return out[:limit], {"tools": tools, "total": total, "truncated": total > limit}
+
+
+# ── Dependencies ──────────────────────────────────────────────────────────────
+#
+# Which packages a change adds or moves to a new version, read from the added
+# lines of the manifests and lock files it touches. The engine only names
+# them; the host asks a vulnerability database (OSV) and hands the answer to
+# `findings_from_osv`. What leaves the host is a package name and a version,
+# never a line of the repository's own code.
+
+_MAX_DEPENDENCIES = 300
+_REQ_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*([0-9][A-Za-z0-9.!+_-]*)")
+_NPM_DEP_RE = re.compile(
+    r"^\s*\"((?:@[\w.-]+/)?[\w.-]+)\"\s*:\s*\"\s*(?:[\^~]|>=|=|v)?\s*(\d+\.\d+\.\d+(?:-[\w.]+)?)\s*\"\s*,?\s*$")
+_NPM_SECTION_RE = re.compile(r"^\s*\"([\w-]+)\"\s*:\s*\{\s*$")
+_NPM_DEP_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies",
+                     "overrides", "resolutions")
+_NPM_NOT_PACKAGES = ("version", "node", "npm", "yarn", "pnpm")
+_NPM_LOCK_NAME_RE = re.compile(r"^\s*\"(?:[^\"]*/)?node_modules/((?:@[\w.-]+/)?[\w.-]+)\"\s*:\s*\{")
+_JSON_VERSION_RE = re.compile(r"^\s*\"version\"\s*:\s*\"(\d[^\"]*)\"")
+_YARN_NAME_RE = re.compile(r"^\"?((?:@[^@/\"\s]+/)?[^@\"\s]+)@")
+_YARN_VERSION_RE = re.compile(r"^\s+version:?\s+\"?(\d[^\"\s]*)\"?")
+_TOML_NAME_RE = re.compile(r"^name\s*=\s*\"([^\"]+)\"")
+_TOML_VERSION_RE = re.compile(r"^version\s*=\s*\"(\d[^\"]*)\"")
+_GEM_RE = re.compile(r"^ {4}([A-Za-z0-9_.-]+) \((\d[\w.-]*)\)\s*$")
+_GO_RE = re.compile(r"^\s*(?:require\s+)?([A-Za-z0-9][\w.~-]*\.[a-z]{2,}[\w./~-]*)\s+v(\d[\w.+-]*)")
+
+
+def manifest_kind(path: str) -> str | None:
+    """How to read `path` as a list of dependencies, or None when it is not one."""
+    low = (path or "").lower()
+    if "node_modules/" in low:
+        return None
+    base = low.rsplit("/", 1)[-1]
+    if base == "package.json":
+        return "package.json"
+    if base in ("package-lock.json", "npm-shrinkwrap.json"):
+        return "package-lock"
+    if base == "yarn.lock":
+        return "yarn.lock"
+    if base == "go.mod":
+        return "go.mod"
+    if base == "cargo.lock":
+        return "toml:crates.io"
+    if base in ("poetry.lock", "uv.lock", "pdm.lock"):
+        return "toml:PyPI"
+    if base == "gemfile.lock":
+        return "gemfile.lock"
+    if base.endswith(".txt") and (base.startswith(("requirements", "constraints"))
+                                  or "/requirements/" in "/" + low):
+        return "requirements"
+    return None
+
+
+def _patch_lines(patch: str):
+    """(added, new line number, text) for the added and unchanged lines of a
+    unified diff; (None, 0, "") where a new hunk starts, so a reader that
+    carries state from line to line knows the lines are no longer adjacent."""
+    number = 0
+    for raw in (patch or "").split("\n"):
+        m = _HUNK_RE.match(raw)
+        if m:
+            number = int(m.group(1))
+            yield None, 0, ""
+            continue
+        if raw.startswith(("\\", "-")):
+            continue
+        yield raw.startswith("+"), number, (raw[1:] if raw[:1] in ("+", " ") else raw)[:_MAX_LINE]
+        number += 1
+
+
+def _manifest_dependencies(kind: str, patch: str):
+    """(ecosystem, name, version, line) for every dependency the diff adds or
+    moves. A version range in package.json is read at its lowest version."""
+    current = None                      # the package or section the lines above named
+    for added, number, text_ in _patch_lines(patch):
+        if added is None:
+            current = None
+            continue
+        if kind == "requirements":
+            m = _REQ_RE.match(text_) if added else None
+            if m:
+                yield "PyPI", re.sub(r"[-_.]+", "-", m.group(1)).lower(), m.group(2), number
+        elif kind == "package.json":
+            section = _NPM_SECTION_RE.match(text_)
+            if section:
+                current = section.group(1)
+            elif text_.strip().startswith("}"):
+                current = None
+            m = _NPM_DEP_RE.match(text_) if added else None
+            if m and m.group(1) not in _NPM_NOT_PACKAGES and (current is None or current in _NPM_DEP_SECTIONS):
+                yield "npm", m.group(1), m.group(2), number
+        elif kind in ("package-lock", "yarn.lock") or kind.startswith("toml:"):
+            name_re, version_re, ecosystem = {
+                "package-lock": (_NPM_LOCK_NAME_RE, _JSON_VERSION_RE, "npm"),
+                "yarn.lock": (_YARN_NAME_RE, _YARN_VERSION_RE, "npm"),
+            }.get(kind) or (_TOML_NAME_RE, _TOML_VERSION_RE, kind.split(":", 1)[1])
+            m = name_re.match(text_)
+            if m:
+                current = m.group(1)
+                continue
+            m = version_re.match(text_)
+            if m and current:
+                if added:
+                    name = re.sub(r"[-_.]+", "-", current).lower() if ecosystem == "PyPI" else current
+                    yield ecosystem, name, m.group(1), number
+                current = None
+        elif kind == "gemfile.lock":
+            m = _GEM_RE.match(text_) if added else None
+            if m:
+                yield "RubyGems", m.group(1), m.group(2), number
+        elif kind == "go.mod":
+            stripped = text_.strip()
+            m = _GO_RE.match(text_) if added and not stripped.startswith(("//", "replace", "exclude", "module", "go ")) else None
+            if m:
+                yield "Go", m.group(1), m.group(2), number
+
+
+def changed_dependencies(ctx: GateContext) -> list[dict]:
+    """[{ecosystem, name, version, path, line}] for every dependency this
+    change adds or moves, once each."""
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for f in ctx.files:
+        kind = manifest_kind(f.get("path", ""))
+        patch = f.get("patch")
+        if not kind or not isinstance(patch, str) or (f.get("status") or "") == "removed":
+            continue
+        for ecosystem, name, version, line in _manifest_dependencies(kind, patch):
+            key = (ecosystem, name, version)
+            if key in seen or len(out) >= _MAX_DEPENDENCIES:
+                continue
+            seen.add(key)
+            out.append({"ecosystem": ecosystem, "name": name[:200], "version": version[:80],
+                        "path": f["path"], "line": number_or_zero(line)})
+    return out
+
+
+def number_or_zero(v) -> int:
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+def changed_manifests(ctx: GateContext) -> list[str]:
+    return [f.get("path", "") for f in ctx.files
+            if manifest_kind(f.get("path", "")) and (f.get("status") or "") != "removed"
+            and int(f.get("additions") or 0) > 0]
+
+
+def osv_queries(packages: list[dict]) -> list[dict]:
+    """The body of an OSV `querybatch` call, one query per package, in order."""
+    return [{"package": {"name": p["name"], "ecosystem": p["ecosystem"]}, "version": p["version"]}
+            for p in packages]
+
+
+_CVSS3 = {
+    "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}, "AC": {"L": 0.77, "H": 0.44},
+    "UI": {"N": 0.85, "R": 0.62}, "CIA": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "PR": {False: {"N": 0.85, "L": 0.62, "H": 0.27}, True: {"N": 0.85, "L": 0.68, "H": 0.5}},
+}
+
+
+def cvss3_base_score(vector: str) -> float | None:
+    """The CVSS 3.x base score of a vector string, or None when it is not one."""
+    parts = dict(p.split(":", 1) for p in str(vector or "").split("/") if ":" in p)
+    if not str(parts.get("CVSS", "")).startswith("3"):
+        return None
+    try:
+        changed = parts["S"] == "C"
+        exploitability = (8.22 * _CVSS3["AV"][parts["AV"]] * _CVSS3["AC"][parts["AC"]]
+                          * _CVSS3["PR"][changed][parts["PR"]] * _CVSS3["UI"][parts["UI"]])
+        iss = 1 - ((1 - _CVSS3["CIA"][parts["C"]]) * (1 - _CVSS3["CIA"][parts["I"]]) * (1 - _CVSS3["CIA"][parts["A"]]))
+    except KeyError:
+        return None
+    impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 if changed else 6.42 * iss
+    if impact <= 0:
+        return 0.0
+    base = min(1.08 * (impact + exploitability), 10) if changed else min(impact + exploitability, 10)
+    return math.ceil(round(base * 10, 5)) / 10
+
+
+def osv_severity(vuln: dict) -> str | None:
+    """critical / high / medium / low for an OSV record, or None when the
+    record does not say."""
+    if str(vuln.get("id") or "").startswith("MAL-"):
+        return "critical"               # a package published to do harm
+    named = str(((vuln.get("database_specific") or {}).get("severity")) or "").strip().lower()
+    named = {"moderate": "medium"}.get(named, named)
+    if named in ("critical", "high", "medium", "low"):
+        return named
+    for entry in vuln.get("severity") or []:
+        score = cvss3_base_score((entry or {}).get("score")) if isinstance(entry, dict) else None
+        if score is not None:
+            return "critical" if score >= 9 else "high" if score >= 7 else "medium" if score >= 4 else "low"
+    return None
+
+
+def _osv_fixed(vuln: dict, package: dict) -> list[str]:
+    def norm(n: str) -> str:
+        return re.sub(r"[-_.]+", "-", str(n or "")).lower()
+    out: list[str] = []
+    for affected in vuln.get("affected") or []:
+        if norm(((affected or {}).get("package") or {}).get("name")) != norm(package["name"]):
+            continue
+        for rng in affected.get("ranges") or []:
+            for event in rng.get("events") or []:
+                fixed = (event or {}).get("fixed")
+                if fixed and rng.get("type") != "GIT" and str(fixed) not in out:
+                    out.append(str(fixed))
+    return out
+
+
+def findings_from_osv(packages: list[dict], results: list[list[str]], details: dict[str, dict]) -> list[dict]:
+    """One finding per vulnerable package. `results[i]` is the list of OSV ids
+    for `packages[i]`; `details` holds the OSV record of each id the host
+    fetched. Records that name the same vulnerability (a GHSA and its PYSEC
+    twin share a CVE alias) are counted once."""
+    out: list[dict] = []
+    for package, ids in zip(packages, results):
+        groups: list[dict] = []
+        for vid in sorted({str(i) for i in (ids or []) if i}):
+            record = details.get(vid) or {}
+            names = {vid, *[str(a) for a in (record.get("aliases") or [])]}
+            group = next((g for g in groups if g["names"] & names), None)
+            if group is None:
+                group = {"names": set(), "severity": None, "fixed": []}
+                groups.append(group)
+            group["names"] |= names
+            severity = osv_severity(record) if record else None
+            if severity and (group["severity"] is None
+                             or _SEVERITY_RANK[severity] > _SEVERITY_RANK[group["severity"]]):
+                group["severity"] = severity
+            group["fixed"] += [v for v in _osv_fixed(record, package) if v not in group["fixed"]]
+        if not groups:
+            continue
+        for g in groups:
+            ordered = sorted(g["names"], key=lambda n: (not n.startswith("CVE-"), not n.startswith("GHSA-"), n))
+            g["id"] = ordered[0]
+        groups.sort(key=lambda g: (-_SEVERITY_RANK[g["severity"] or "medium"], g["id"]))
+        worst = groups[0]["severity"] or "medium"
+        unrated = sum(1 for g in groups if g["severity"] is None)
+        fixed: list[str] = []
+        for g in groups:
+            fixed += [v for v in g["fixed"] if v not in fixed]
+        n = len(groups)
+        message = (f"{package['name']} {package['version']} has {n} known vulnerabilit{'y' if n == 1 else 'ies'} "
+                   f"({', '.join(g['id'] for g in groups[:3])}{' and more' if n > 3 else ''}); "
+                   f"the most severe is {worst}"
+                   + (f", {unrated} with no severity on record" if unrated else "") + "."
+                   + (f" Fixed in {', '.join(fixed[:3])}." if fixed else ""))
+        key = f"{package['ecosystem']}|{package['name']}|{package['version']}|{','.join(sorted(g['id'] for g in groups))}"
+        out.append(_finding(CHECK_DEPENDENCIES, groups[0]["id"][:120], worst, package.get("path", ""),
+                            package.get("line", 0), message, key, source="osv"))
+    return out
+
+
+# ── Tickets ───────────────────────────────────────────────────────────────────
+#
+# Which ticket a change says it is for. A tracker key (PAY-12) is read from
+# the title, the branch, the description and the commit messages, in that
+# order; a GitHub issue only where the author linked it on purpose ("Closes
+# #12"), because a bare #12 is as often a mention of another pull request.
+
+_TICKET_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])([A-Z][A-Z0-9]{1,9})-(\d{1,7})(?![A-Za-z0-9_]|-\d)")
+_TICKET_BRANCH_RE = re.compile(r"(?:^|[/_-])([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,7})(?=$|[/_-])")
+# Written like a ticket key and never one.
+_NOT_TICKETS = {"UTF", "SHA", "MD", "ISO", "RFC", "CVE", "CWE", "GHSA", "PYSEC", "HTTP", "TLS", "SSL", "AES", "RSA",
+                "BASE", "PEP", "ES", "UTC", "GMT", "COVID", "GPT", "SOC", "IEEE", "ANSI", "ECMA", "WCAG"}
+_ISSUE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|references|part of|implements)\b\s*:?\s+"
+    r"(?:(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:/issues/|#)|#)(\d{1,7})\b", re.I)
+
+
+def ticket_refs(ctx: GateContext, projects: list[str] | None = None) -> list[str]:
+    """The tickets this change names, most deliberate first: "PAY-12" for a
+    tracker key, "GH-12" for an issue of this repository. With `projects`,
+    only keys of those projects count, and a lower-case branch name
+    (feature/pay-12-refunds) is read too; without it, only capitals are."""
+    wanted = {str(p).upper() for p in (projects or []) if p}
+    out: list[str] = []
+
+    def add(key: str) -> None:
+        if key not in out and len(out) < 20:
+            out.append(key)
+
+    def keys(text_: str, pattern=_TICKET_KEY_RE) -> None:
+        for m in pattern.finditer(text_ or ""):
+            name = m.group(1).upper()
+            if (name in wanted) if wanted else (name not in _NOT_TICKETS and m.group(1).isupper()):
+                add(f"{name}-{int(m.group(2))}")
+
+    def issues(text_: str) -> None:
+        for m in _ISSUE_RE.finditer(text_ or ""):
+            if (not m.group(1) or m.group(1).lower() == (ctx.repo or "").lower()) and (not wanted or "GH" in wanted):
+                add(f"GH-{int(m.group(2))}")
+
+    messages = "\n".join(c.message or "" for c in ctx.commits)
+    keys(ctx.title)
+    issues(ctx.title)
+    keys(ctx.head_ref, _TICKET_BRANCH_RE)
+    keys(ctx.body)
+    issues(ctx.body)
+    keys(messages)
+    issues(messages)
+    return out
+
+
+def _ticket_findings(ctx: GateContext, rules: GateRules) -> tuple[list[dict], dict]:
+    """Findings about the ticket, and what `checks.ticket` records. A waiver
+    covers one pull request: the fingerprint holds its number."""
+    if rules.check_ticket == "off" and rules.check_conformance == "off":
+        return [], {"level": "off", "status": "off", "key": None, "refs": []}
+    looked = ctx.ticket or {}
+    refs = ticket_refs(ctx, rules.ticket_projects)
+    status = looked.get("status") if looked.get("status") in ("found", "not_found", "failed") else None
+    if not refs and status is None:
+        status = "none"
+    elif status is None:
+        status = "not_checked"          # named, and nobody could say whether it exists
+    key = str(looked.get("key") or (refs[0] if refs else "")) or None
+    record = {"level": rules.check_ticket, "status": status, "key": key, "refs": refs[:5],
+              "state": str(looked.get("state") or "")[:60] or None, "closed": bool(looked.get("closed")),
+              "url": str(looked.get("url") or "")[:500] or None}
+    if rules.check_ticket == "off":
+        return [], record
+
+    def one(rule: str, severity: str, message: str) -> list[dict]:
+        return [_finding(CHECK_TICKET, rule, severity, "", 0, message, f"pr{ctx.number}|{rule}|{key or ''}")]
+
+    expected = f" from {', '.join(rules.ticket_projects)}" if rules.ticket_projects else ""
+    if status == "none":
+        return one("no-ticket", "high", f"This pull request names no ticket{expected}. Put its key in the title."), record
+    if status == "not_found":
+        return one("unknown-ticket", "high", f"{key} is not a ticket in the project linked to this repository."), record
+    if status == "found" and record["closed"]:
+        return one("closed-ticket", "medium", f"{key} is already closed, so it may not be what this change is for."), record
+    return [], record
+
+
+def _conformance_findings(ctx: GateContext, rules: GateRules, key: str | None) -> tuple[list[dict], dict]:
+    """A model's comparison as findings. They say how many points differ, not
+    what the ticket says: a ticket can be private where a pull request is not."""
+    if rules.check_conformance == "off":
+        return [], {"level": "off", "status": "off"}
+    c = ctx.conformance or {}
+    status = c.get("status") if c.get("status") in ("ran", "failed", "not_run") else "not_run"
+    missing = [m for m in (c.get("missing") or []) if isinstance(m, dict)][:10]
+    extra = [m for m in (c.get("extra") or []) if isinstance(m, dict)][:10]
+    record = {"level": rules.check_conformance, "status": status, "verdict": c.get("verdict"), "key": c.get("key") or key,
+              "model": c.get("model"), "reason": str(c.get("reason") or "")[:300] or None,
+              "partial": bool(c.get("partial")), "ticket_hash": c.get("ticket_hash"),
+              "missing": missing, "extra": extra}
+    if status != "ran":
+        return [], record
+    out: list[dict] = []
+    for rule, severity, items, text_ in (
+            ("not-done", "medium", missing, "asked for in {key} {was} not found in this change"),
+            ("not-asked", "low", extra, "in this change {was} not asked for in {key}")):
+        if items:
+            n = len(items)
+            message = (f"{n} thing{'s' if n != 1 else ''} "
+                       + text_.format(key=record["key"] or "the ticket", was="were" if n != 1 else "was")
+                       + ". A model compared them; a person decides.")
+            out.append(_finding(CHECK_CONFORMANCE, rule, severity, "", 0, message,
+                                f"pr{ctx.number}|{ctx.head_sha}|{rule}", source="model"))
+    return out, record
+
+
+_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY[A-Z ]*-----.*?(?:-----END [A-Z ]*PRIVATE KEY[A-Z ]*-----|\Z)", re.S)
+
+
+def redact_secrets(text_: str) -> str:
+    """`text_` with everything the secrets check would flag replaced. For a
+    host that hands a diff to a model."""
+    out = _KEY_BLOCK_RE.sub("[redacted]", text_ or "")
+    for _, _, pattern in _SECRET_RULES:
+        out = pattern.sub("[redacted]", out)
+    return _GENERIC_SECRET_RE.sub(lambda m: m.group(0).replace(m.group(2), "[redacted]"), out)
+
+
+def judge_findings(ctx: GateContext, rules: GateRules, identity: Identity) -> tuple[list[dict], dict]:
+    """Every finding with what it does to this verdict: `block`, `review`
+    (needs a human approval) or `note`, and whether a waiver covers it.
+
+    A waiver is honoured only from someone who could have approved the
+    change: not the pull request's author, and not the agent's operator."""
+    if ctx.scan is None:
+        result = scan_changes(ctx)
+        coverage = result["coverage"]
+        raw = result["findings"] + [f for f in ctx.findings if f.get("source") != "engine"]
+    else:
+        coverage = dict(ctx.scan)
+        raw = list(ctx.findings)
+
+    # These two are the engine's own words: whatever a caller sent under their
+    # names is dropped, and they are worked out again here.
+    raw = [f for f in raw if f.get("check") not in (CHECK_TICKET, CHECK_CONFORMANCE)]
+    ticket_found, ticket_record = _ticket_findings(ctx, rules)
+    conformance_found, conformance_record = _conformance_findings(ctx, rules, ticket_record.get("key"))
+    raw += ticket_found + conformance_found
+
+    waivers: dict[str, dict] = {}
+    refused: list[dict] = []
+    for w in ctx.waivers:
+        login = (w.get("by_login") or "").lower()
+        own = login and (login == (ctx.author_login or "").lower() or (
+            rules.operator_cannot_approve and identity.operator and login == identity.operator.lower()))
+        if own:
+            refused.append({"fingerprint": w.get("fingerprint"), "by": w.get("by") or w.get("by_login")})
+        else:
+            waivers[str(w["fingerprint"])] = w
+
+    changed = {f.get("path", "") for f in ctx.files}
+    threshold = _SEVERITY_RANK.get(rules.sarif_block_at, 99)
+    judged: list[dict] = []
+    seen: set[str] = set()
+    for f in raw:
+        fp = str(f.get("fingerprint") or "")
+        if not fp or fp in seen:
+            continue
+        seen.add(fp)
+        check = str(f.get("check") or "")
+        severity = f.get("severity") if f.get("severity") in _SEVERITY_RANK else "medium"
+        rank = _SEVERITY_RANK[severity]
+        if ((check in (CHECK_SECRETS, CHECK_MIGRATIONS) and f.get("source", "engine") == "engine")
+                or (check == CHECK_DEPENDENCIES and f.get("source") == "osv")
+                or check in (CHECK_TICKET, CHECK_CONFORMANCE)):
+            level = {CHECK_SECRETS: rules.check_secrets, CHECK_MIGRATIONS: rules.check_migrations,
+                     CHECK_DEPENDENCIES: rules.check_dependencies, CHECK_TICKET: rules.check_ticket,
+                     CHECK_CONFORMANCE: rules.check_conformance}[check]
+            if level == "off":
+                continue
+            action = "block" if (level == "block" and rank >= _SEVERITY_RANK["high"]) else "review"
+        else:
+            if rules.sarif_block_at == "off":
+                continue
+            if rules.sarif_scope == "changed" and f.get("path") not in changed:
+                continue
+            action = "block" if rank >= threshold else "note"
+        item = {"check": check, "rule": str(f.get("rule") or ""), "severity": severity,
+                "path": str(f.get("path") or ""), "line": int(f.get("line") or 0),
+                "message": str(f.get("message") or "")[:300], "fingerprint": fp,
+                "source": str(f.get("source") or "engine"), "action": action, "waived": False}
+        w = waivers.get(fp)
+        if w and action != "note":
+            item["waived"] = True
+            item["waiver"] = {"by": w.get("by") or w.get("by_login"), "reason": str(w.get("reason") or "")[:500],
+                              "expires_at": w.get("expires_at"), "id": w.get("id")}
+        judged.append(item)
+    order = {"block": 0, "review": 1, "note": 2}
+    judged.sort(key=lambda i: (i["waived"], order[i["action"]], -_SEVERITY_RANK[i["severity"]], i["path"], i["line"]))
+
+    def count(check: str | None, **match) -> int:
+        return sum(1 for i in judged if (check is None or i["check"] == check)
+                   and all(i[k] == v for k, v in match.items()))
+
+    builtin = (CHECK_SECRETS, CHECK_MIGRATIONS, CHECK_DEPENDENCIES, CHECK_TICKET, CHECK_CONFORMANCE)
+    manifests = changed_manifests(ctx)
+    deps = dict(ctx.deps or {})
+    if rules.check_dependencies == "off":
+        deps_status = "off"
+    elif deps.get("status") in ("ran", "failed"):
+        deps_status = deps["status"]
+    else:
+        # No lookup was made: that only matters when a manifest changed.
+        deps_status = "not_run" if manifests else "none"
+    checks = {
+        "coverage": coverage,
+        CHECK_SECRETS: {"level": rules.check_secrets, "findings": count(CHECK_SECRETS)},
+        CHECK_MIGRATIONS: {"level": rules.check_migrations, "findings": count(CHECK_MIGRATIONS)},
+        CHECK_DEPENDENCIES: {"level": rules.check_dependencies, "findings": count(CHECK_DEPENDENCIES),
+                             "status": deps_status, "packages": number_or_zero(deps.get("packages")),
+                             "manifests": manifests[:10]},
+        CHECK_TICKET: ticket_record,
+        CHECK_CONFORMANCE: conformance_record,
+        "scanners": {"block_at": rules.sarif_block_at, "reported": sorted(set(ctx.reports)),
+                     "required": list(rules.required_scanners),
+                     "missing": [t for t in rules.required_scanners
+                                 if t.lower() not in {r.lower() for r in ctx.reports}],
+                     "findings": sum(1 for i in judged if i["check"] not in builtin)},
+        "total": len(judged),
+        "blocking": sum(1 for i in judged if i["action"] == "block" and not i["waived"]),
+        "review": sum(1 for i in judged if i["action"] == "review" and not i["waived"]),
+        "waived": sum(1 for i in judged if i["waived"]),
+        "waivers_refused": refused,
+    }
+    return judged[:_MAX_FINDINGS], checks
+
+
+def _where(f: dict) -> str:
+    if f.get("check") in (CHECK_TICKET, CHECK_CONFORMANCE):
+        return "the pull request"
+    return f"{f['path']}:{f['line']}" if f.get("line") else (f.get("path") or "?")
+
+
+def _at(f: dict) -> str:
+    where = _where(f)
+    return f" on {where}" if where == "the pull request" else f" at {where}"
+
+
+def _finding_list(items: list[dict], limit: int = 3) -> str:
+    shown = "; ".join(f"{i['check']}/{i['rule']}{_at(i)}" for i in items[:limit])
+    return shown + (f"; and {len(items) - limit} more" if len(items) > limit else "")
+
+
 # ── Evaluation ────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -524,6 +1473,8 @@ class Verdict:
     reasons: list[str] = field(default_factory=list)
     approvals: dict = field(default_factory=dict)
     protected_hits: list[dict] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
+    checks: dict = field(default_factory=dict)
     identity: dict = field(default_factory=dict)
     rules: dict = field(default_factory=dict)
     engine_version: str = ENGINE_VERSION
@@ -607,6 +1558,7 @@ def protected_hits(ctx: GateContext, rules: GateRules) -> list[dict]:
 
 def evaluate(ctx: GateContext, rules: GateRules, *, rule_files: tuple[str, ...] = RULE_FILES) -> Verdict:
     identity = identify(ctx)
+    rules = rules.for_agent(identity.vendor)
     verdict = Verdict(status=STATUS_PASS, identity=identity.as_dict(), rules=rules.as_dict())
 
     if rules.scope == "agents" and identity.kind == "human":
@@ -652,11 +1604,74 @@ def evaluate(ctx: GateContext, rules: GateRules, *, rule_files: tuple[str, ...] 
 
     rule_edits = sorted({f["path"] for f in ctx.files if f.get("path") in rule_files})
 
+    findings, checks = judge_findings(ctx, rules, identity)
+    verdict.findings = findings
+    verdict.checks = checks
+    blocking = [f for f in findings if f["action"] == "block" and not f["waived"]]
+    to_review = [f for f in findings if f["action"] == "review" and not f["waived"]]
+    waived = [f for f in findings if f["waived"]]
+    coverage = checks["coverage"]
+    checks_on = rules.check_secrets != "off" or rules.check_migrations != "off"
+    unscanned = int(coverage.get("unscanned_count") or 0) if checks_on else 0
+    if blocking:
+        blocked.append(f"{len(blocking)} finding{'s' if len(blocking) != 1 else ''} must be fixed or waived: "
+                       f"{_finding_list(blocking)}.")
+    if checks["scanners"]["missing"]:
+        waiting.append("No report yet from the required scanner"
+                       f"{'s' if len(checks['scanners']['missing']) != 1 else ''}: "
+                       f"{', '.join(checks['scanners']['missing'])}.")
+
     tally = tally_approvals(ctx, rules, identity)
     have = len(tally["counted"])
     need = rules.min_approvers
-    if (hits or rule_edits or incomplete) and need < 1:
+    deps = checks[CHECK_DEPENDENCIES]
+    deps_failed = deps["status"] == "failed"
+    # A check somebody switched on that could not be made is a reason to look.
+    ticket, conformance = checks[CHECK_TICKET], checks[CHECK_CONFORMANCE]
+    ticket_failed = ticket["level"] != "off" and ticket["status"] == "failed"
+    conformance_failed = conformance["status"] == "failed"
+    if (hits or rule_edits or incomplete or to_review or unscanned or deps_failed or ticket_failed
+            or conformance_failed) and need < 1:
         need = 1
+    if to_review:
+        line = (f"{len(to_review)} finding{'s need' if len(to_review) != 1 else ' needs'} a human to look: "
+                f"{_finding_list(to_review)}.")
+        (waiting if have < need else verdict.reasons).append(line)
+    if unscanned:
+        line = (f"{unscanned} changed file{'s' if unscanned != 1 else ''} could not be checked for secrets "
+                f"(GitHub returned no diff for {', '.join(coverage.get('unscanned') or [])[:300]}).")
+        (waiting if have < need else verdict.reasons).append(line)
+    if checks_on and coverage.get("status") == "not_run":
+        verdict.reasons.append("Content checks did not run: the caller sent no diff.")
+    if deps_failed:
+        line = ("The vulnerability database could not be reached, so the dependencies this change adds "
+                f"or moves ({', '.join(deps['manifests'])[:200] or 'in its manifests'}) were not looked up.")
+        (waiting if have < need else verdict.reasons).append(line)
+    elif deps["status"] == "not_run":
+        verdict.reasons.append("The dependency check did not run: "
+                               f"{', '.join(deps['manifests'])[:200]} changed and nothing looked it up.")
+    if ticket_failed:
+        (waiting if have < need else verdict.reasons).append(
+            f"The tracker could not be reached, so {ticket['key'] or 'the ticket'} was not looked up.")
+    elif ticket["level"] != "off" and ticket["status"] == "found" and not ticket["closed"]:
+        verdict.reasons.append(f"For {ticket['key']}.")
+    elif ticket["level"] != "off" and ticket["status"] == "not_checked":
+        verdict.reasons.append(f"Names {ticket['key']}; nothing here could check that it exists.")
+    if conformance_failed:
+        (waiting if have < need else verdict.reasons).append(
+            f"The change was not compared with its ticket: {conformance['reason'] or 'the comparison failed'}.")
+    elif conformance["status"] == "not_run":
+        verdict.reasons.append("The change was not compared with its ticket: "
+                               f"{conformance['reason'] or 'only the GitHub App can do that'}.")
+    elif conformance["status"] == "ran" and conformance["verdict"] == "unclear":
+        verdict.reasons.append(f"{conformance['key']} does not say enough to compare this change with it.")
+    for f in waived:
+        w = f.get("waiver") or {}
+        verdict.reasons.append(f"Waived by {w.get('by') or 'unknown'}: {f['check']}/{f['rule']}{_at(f)}"
+                               + (f" ({w['reason']})" if w.get("reason") else "") + ".")
+    for r in checks["waivers_refused"]:
+        verdict.reasons.append(f"A waiver from {r.get('by') or 'the author'} was not applied: the author of a "
+                               f"change, or the operator of its agent, cannot waive its findings.")
     if incomplete:
         line = (f"GitHub returned {len(ctx.files)} of {ctx.changed_files or len(ctx.files)} changed files and "
                 f"{len(ctx.commits)} of {ctx.commit_count or len(ctx.commits)} commits; the unseen part is "
@@ -724,7 +1739,8 @@ def summary_markdown(ctx: GateContext, verdict: Verdict, *, details_url: str | N
         f"| **Authored by** | {agent} ({ident.get('confidence', 'none')} confidence) |",
         f"| **Operator** | {('@' + ident['operator']) if ident.get('operator') else '—'} |",
         f"| **Approvals** | {verdict.approvals.get('have', 0)} of {verdict.approvals.get('need', 0)} |",
-        f"| **Policy** | {verdict.rules.get('name', 'default')} ({verdict.rules.get('source', 'default')}) |",
+        f"| **Policy** | {verdict.rules.get('name', 'default')} ({verdict.rules.get('source', 'default')})"
+        + (f", with the stricter rules set for {agent}" if verdict.rules.get("applied_agent") else "") + " |",
         "",
     ]
     for r in verdict.reasons:
@@ -735,6 +1751,20 @@ def summary_markdown(ctx: GateContext, verdict: Verdict, *, details_url: str | N
         for h in verdict.protected_hits:
             lines.append(f"- `{h['pattern']}` → " + ", ".join(f"`{p}`" for p in h["paths"][:5])
                          + (f" (+{h['count'] - 5} more)" if h["count"] > 5 else ""))
+    if verdict.findings:
+        label = {"block": "must fix or waive", "review": "needs a human", "note": "noted"}
+        lines.append("")
+        lines.append("**Findings**")
+        lines.append("")
+        lines.append("| Severity | Check | Where | Result |")
+        lines.append("|---|---|---|---|")
+        for f in verdict.findings[:15]:
+            w = f.get("waiver") or {}
+            result = f"waived by {w.get('by') or 'unknown'}" if f.get("waived") else label.get(f["action"], f["action"])
+            lines.append(f"| {f['severity']} | {f['check']} / {f['rule']} | `{_where(f)}` | {result} |")
+        total = int((verdict.checks or {}).get("total") or len(verdict.findings))
+        if total > 15:
+            lines.append(f"| | | | and {total - 15} more |")
     lines.append("")
     foot = f"Evolune Gate v{ENGINE_VERSION}"
     if attestation_digest:
@@ -746,6 +1776,44 @@ def summary_markdown(ctx: GateContext, verdict: Verdict, *, details_url: str | N
 
 
 # ── Attestation ───────────────────────────────────────────────────────────────
+
+# Which SOC 2 criteria (2017 Trust Services Criteria) and ISO/IEC 27001:2022
+# Annex A controls a verdict is evidence *for*, and the part of the statement
+# that holds it. Evidence, not a finding of compliance: an auditor decides
+# that, from this and from everything the gate cannot see.
+def control_refs(verdict: Verdict) -> list[dict]:
+    if verdict.status == STATUS_SKIPPED:
+        return []
+    checks = verdict.checks or {}
+    out: list[tuple[str, str, str]] = [
+        ("SOC2", "CC8.1", "verdict"), ("ISO27001", "A.8.32", "verdict")]
+    if (verdict.approvals or {}).get("counted") and (verdict.rules or {}).get("operator_cannot_approve"):
+        out.append(("ISO27001", "A.5.3", "verdict.approvals"))
+    coverage = checks.get("coverage") or {}
+    on = [c for c in (CHECK_SECRETS, CHECK_MIGRATIONS) if (checks.get(c) or {}).get("level", "off") != "off"]
+    if coverage.get("status") == "ran" and on:
+        out += [("SOC2", "CC7.1", "checks"), ("ISO27001", "A.8.29", "checks")]
+    deps = checks.get(CHECK_DEPENDENCIES) or {}
+    if deps.get("status") == "ran":
+        if ("SOC2", "CC7.1", "checks") not in out:
+            out.append(("SOC2", "CC7.1", "checks.dependencies"))
+        out.append(("ISO27001", "A.8.8", "checks.dependencies"))
+    return [{"framework": f, "control": c, "evidence": e} for f, c, e in out]
+
+
+def _attested_checks(checks: dict) -> dict:
+    """`checks` without what came out of the ticket: a statement travels
+    further than the tracker does. How many points differed stays; what they
+    were is on the Gate page."""
+    out = dict(checks or {})
+    conformance = out.get(CHECK_CONFORMANCE)
+    if isinstance(conformance, dict) and conformance.get("status") not in (None, "off"):
+        out[CHECK_CONFORMANCE] = {
+            **{k: conformance.get(k) for k in ("level", "status", "verdict", "key", "model", "partial")},
+            "missing": len(conformance.get("missing") or []), "extra": len(conformance.get("extra") or []),
+            "decidedBy": "model; advisory"}
+    return out
+
 
 def build_statement(ctx: GateContext, verdict: Verdict, *, evaluated_at: str, evaluator: str,
                     policy_name: str | None = None, rules_source: str | None = None) -> dict:
@@ -774,6 +1842,13 @@ def build_statement(ctx: GateContext, verdict: Verdict, *, evaluated_at: str, ev
                        "rules": verdict.rules},
             "verdict": {"status": verdict.status, "reasons": verdict.reasons,
                         "approvals": verdict.approvals, "protectedPaths": verdict.protected_hits},
+            # What the content checks covered and found. A finding is the rule,
+            # the place and a fingerprint: never the matched text.
+            "checks": _attested_checks(verdict.checks),
+            "controls": control_refs(verdict),
+            "findings": [{k: f.get(k) for k in ("check", "rule", "severity", "path", "line", "fingerprint",
+                                                "source", "action", "waived", "waiver") if k in f}
+                         for f in verdict.findings],
             "change": {"files": len(ctx.files),
                        "additions": sum(int(f.get("additions") or 0) for f in ctx.files),
                        "deletions": sum(int(f.get("deletions") or 0) for f in ctx.files),
