@@ -44,3 +44,48 @@ gate:
   blocked_agents: []
   allowed_agents: []
   block_unidentified_bots: false
+
+  # Content checks, read from the lines the pull request adds.
+  #   block   a high or critical finding stops the merge until it is fixed
+  #           (or, in hosted mode, waived by a named person); a lesser one
+  #           needs a human approval
+  #   review  every finding needs a human approval
+  #   off     the check does not run
+  checks:
+    secrets: block        # committed keys, tokens and passwords
+    migrations: review    # dropped tables and columns, type changes, renames
+    # Dependencies this pull request adds or moves to a version with a known
+    # vulnerability (looked up in OSV; only package name and version are sent).
+    dependencies: review
+    # Findings from other scanners (the action's `sarif-path`, or uploaded to
+    # POST /v1/gate/findings): the severity from which they block, or off.
+    sarif: high
+    # The pull request must name the ticket it was asked for in: in its title,
+    # branch, description or commits. Off by default.
+    ticket: off
+    # Compare the change with that ticket. Needs the Evolune GitHub App and a
+    # tracker connected to the project. A model does the comparing, so it can
+    # only ask for a human (review), never pass or block. Off by default.
+    conformance: off
+
+  # Which keys count as a ticket, e.g. [PAY, OPS], or GH for this repository's
+  # own issues ("Closes #12"). Empty = any tracker key; in hosted mode, the
+  # tracker linked to the project.
+  ticket_projects: []
+
+  # Judge other scanners' findings only on files this pull request touches
+  # (changed), or anywhere they report (all).
+  sarif_scope: changed
+
+  # Scanners that must have reported on the commit. Until they do, the gate waits.
+  required_scanners: []
+
+  # Stricter rules for one agent, by the keys listed above. An entry can only
+  # tighten: a value that asks for less than the rules above it is ignored.
+  # agents:
+  #   devin:
+  #     min_approvers: 2
+  #     protected_paths: ["db/**"]
+  #     checks: { migrations: block, dependencies: block }
+  #   unknown_bot:
+  #     block: true

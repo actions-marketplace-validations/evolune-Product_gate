@@ -1,0 +1,7 @@
+- id: evolune-gate
+  name: Evolune Gate (secrets, migrations, dependencies)
+  description: The merge gate's content checks, on what is staged.
+  entry: evolune-gate check --staged
+  language: python
+  pass_filenames: false
+  always_run: true

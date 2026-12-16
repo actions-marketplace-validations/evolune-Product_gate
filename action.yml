@@ -33,6 +33,15 @@ inputs:
   pr-number:
     description: 'Override the pull request number (for workflow_dispatch).'
     required: false
+  sarif-path:
+    description: 'Optional. SARIF files from other scanners (paths or globs, comma separated). Their findings are judged by the same rules.'
+    required: false
+  dependency-lookup:
+    description: 'Look the dependencies this pull request adds or moves up in OSV for known vulnerabilities. Only package names and versions are sent.'
+    default: 'true'
+  osv-api-url:
+    description: 'Optional. An OSV mirror to use instead of https://api.osv.dev.'
+    required: false
 
 outputs:
   status:
@@ -53,6 +62,12 @@ outputs:
   details-url:
     description: 'Link to the verdict on the Evolune Gate page (hosted mode).'
     value: ${{ steps.gate.outputs.details-url }}
+  findings:
+    description: 'Number of findings from the content checks and other scanners.'
+    value: ${{ steps.gate.outputs.findings }}
+  blocking-findings:
+    description: 'Number of findings that block the merge until fixed or waived.'
+    value: ${{ steps.gate.outputs.blocking-findings }}
 
 runs:
   using: 'composite'
@@ -69,4 +84,7 @@ runs:
         INPUT_STATUS_CONTEXT: ${{ inputs.status-context }}
         INPUT_ATTESTATION_PATH: ${{ inputs.attestation-path }}
         INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_SARIF_PATH: ${{ inputs.sarif-path }}
+        INPUT_DEPENDENCY_LOOKUP: ${{ inputs.dependency-lookup }}
+        INPUT_OSV_API_URL: ${{ inputs.osv-api-url }}
       run: python3 "${{ github.action_path }}/run.py"

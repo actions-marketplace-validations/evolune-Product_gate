@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evolune-gate"
-version = "1.0.2"
+version = "1.3.0"
 description = "Identify the AI agent behind a pull request and enforce an approval policy at the merge, across vendors."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -29,6 +29,7 @@ Source = "https://github.com/evolune-Product/gate"
 
 [project.scripts]
 evolune-gate-verify = "evolune_gate.verify:main"
+evolune-gate = "evolune_gate.cli:main"
 
 [tool.setuptools]
 packages = ["evolune_gate"]
